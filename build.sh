@@ -7,4 +7,6 @@ GARBLE="${GARBLE:-$HOME/go/bin/garble}"
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GARBLE" -literals -tiny build -o app-linux-amd64 app.go
 
+tar -cf app-linux-amd64.tar app-linux-amd64
+
 echo "build OK: app-linux-amd64"
