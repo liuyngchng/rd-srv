@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
+	_ "embed"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -15,15 +18,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
+// TLS 证书与私钥由 build.sh 生成后，通过 go:embed 直接打包进二进制
+//
+//go:embed cert.pem
+var certPEM []byte
+
+//go:embed key.pem
+var keyPEM []byte
+
 var (
-	port       string
-	password   string
-	rootDir    string
-	cleanStart bool
-	duration   string
+	port     string
+	password string
+	rootDir  string
+	duration string
 )
 
 // genPassword 生成 12 位随机字母数字密码
@@ -40,8 +51,47 @@ func genPassword(n int) string {
 	return string(b)
 }
 
-// checkAuth 校验 Basic Auth，只比对密码，用户名随意
+// authLimiter 记录登录失败次数，失败 3 次后禁止登录，只能重启服务恢复
+type authLimiter struct {
+	mu       sync.Mutex
+	failures int
+	lockedFlag bool
+}
+
+func (l *authLimiter) isLocked() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lockedFlag
+}
+
+func (l *authLimiter) recordFailure() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failures++
+	if l.failures >= maxAuthFailures {
+		l.lockedFlag = true
+	}
+	return l.lockedFlag
+}
+
+func (l *authLimiter) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failures = 0
+	l.lockedFlag = false
+}
+
+const maxAuthFailures = 3
+
+var limiter = &authLimiter{}
+
+// checkAuth 校验 Basic Auth，用户名必须为 rd，密码比对 password。
+// 连续失败 3 次后锁定，需重启服务才能再次登录。
 func checkAuth(w http.ResponseWriter, r *http.Request) bool {
+	if limiter.isLocked() {
+		http.Error(w, "Too many failed logins, restart service to unlock", http.StatusForbidden)
+		return false
+	}
 	auth := r.Header.Get("Authorization")
 	if auth == "" {
 		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
@@ -50,25 +100,39 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	}
 	parts := strings.SplitN(auth, " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Basic") {
+		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
 		http.Error(w, "Bad auth header", http.StatusUnauthorized)
 		return false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
+		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
 		http.Error(w, "Bad base64", http.StatusUnauthorized)
 		return false
 	}
 	cred := string(decoded)
 	idx := strings.IndexByte(cred, ':')
 	if idx < 0 {
+		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
 		http.Error(w, "Bad credentials", http.StatusUnauthorized)
 		return false
 	}
+	gotUser := cred[:idx]
 	gotPass := cred[idx+1:]
-	if subtle.ConstantTimeCompare([]byte(gotPass), []byte(password)) != 1 {
-		http.Error(w, "Wrong password", http.StatusUnauthorized)
+	userOK := subtle.ConstantTimeCompare([]byte(gotUser), []byte("rd")) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(gotPass), []byte(password)) == 1
+	if !userOK || !passOK {
+		locked := limiter.recordFailure()
+		if locked {
+			log.Printf("auth: too many failed logins, locked until restart")
+			http.Error(w, "Too many failed logins, restart service to unlock", http.StatusForbidden)
+			return false
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
+		http.Error(w, "Wrong username or password", http.StatusUnauthorized)
 		return false
 	}
+	limiter.reset()
 	return true
 }
 
@@ -146,6 +210,12 @@ const fileInput=document.getElementById('file');
 const bar=document.getElementById('bar');
 const prog=document.getElementById('prog');
 const msg=document.getElementById('msg');
+const fmtSpeed=s=>{
+  s=s||0;
+  if(s<1024)return s.toFixed(0)+' B/s';
+  if(s<1048576)return (s/1024).toFixed(1)+' KB/s';
+  return (s/1048576).toFixed(1)+' MB/s';
+};
 form.onsubmit=async(e)=>{
   e.preventDefault();
   if(!fileInput.files.length)return;
@@ -153,15 +223,26 @@ form.onsubmit=async(e)=>{
   for(const file of fileInput.files){
     msg.textContent='正在上传: '+file.name;
     bar.style.width='0';
+    const start=Date.now();
+    let lastLoaded=0,lastTime=start;
     await new Promise((resolve,reject)=>{
       const xhr=new XMLHttpRequest();
       xhr.open('POST','/upload?name='+encodeURIComponent(file.name));
       xhr.upload.onprogress=(ev)=>{
-        if(ev.lengthComputable)bar.style.width=(ev.loaded/ev.total*100)+'%';
+        if(!ev.lengthComputable)return;
+        bar.style.width=(ev.loaded/ev.total*100)+'%';
+        const now=Date.now(),dt=now-lastTime;
+        if(dt>200){
+          const speed=(ev.loaded-lastLoaded)/(dt/1000);
+          lastLoaded=ev.loaded;lastTime=now;
+          msg.textContent='正在上传: '+file.name+' — '+fmtSpeed(speed);
+        }
       };
       xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('HTTP '+xhr.status));
       xhr.onerror=()=>reject(new Error('network error'));
       xhr.send(file);
+    }).then(()=>{
+      msg.textContent=file.name+' 上传完成 ('+fmtSpeed(file.size/((Date.now()-start)/1000))+')';
     }).catch(err=>{msg.textContent='上传失败: '+err.message;});
   }
   msg.textContent='全部上传完成';
@@ -255,6 +336,54 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
+// askClean 通过控制台询问用户是否清空 dir，Y 返回 true，N 返回 false。
+func askClean(dir string) bool {
+	fmt.Printf("清空目录 %s ? (Y/N): ", dir)
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		log.Printf("clean: read input failed: %v, keep files", err)
+		return false
+	}
+	ans := strings.ToUpper(strings.TrimSpace(line))
+	switch ans {
+	case "Y", "YES":
+		return true
+	default:
+		return false
+	}
+}
+
+// cleanDir 清空 dir 下所有内容（保留 dir 本身），并打印删除清单。
+func cleanDir(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		log.Printf("clean: read dir %s failed: %v", dir, err)
+		return
+	}
+	if len(entries) == 0 {
+		log.Printf("clean: %s is empty, nothing removed", dir)
+		return
+	}
+	var removed []string
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		if err := os.RemoveAll(path); err != nil {
+			log.Printf("clean: remove %s failed: %v", path, err)
+		} else {
+			removed = append(removed, path)
+		}
+	}
+	if len(removed) == 0 {
+		log.Printf("clean: nothing removed from %s", dir)
+		return
+	}
+	log.Printf("clean: removed %d item(s) from %s:", len(removed), dir)
+	for _, p := range removed {
+		log.Printf("clean:   %s", p)
+	}
+}
+
 // detectIP 探测本机对外可访问的 IP 地址。
 // 优先返回非回环的局域网 IPv4 地址；找不到则回退为回环地址（127.0.0.1）。
 func detectIP() string {
@@ -288,15 +417,12 @@ func detectIP() string {
 func main() {
 	log.SetFlags(log.Ltime)
 	flag.StringVar(&port, "port", "21006", "listen port")
-	flag.StringVar(&password, "pass", "", "access password (empty = auto-generate)")
 	flag.StringVar(&rootDir, "root", "/tmp/share", "root directory to serve")
-	flag.BoolVar(&cleanStart, "clean", false, "clean the root directory on startup")
 	flag.StringVar(&duration, "duration", "5h", "auto-stop after this duration (0 = run forever)")
 	flag.Parse()
 
-	if password == "" {
-		password = genPassword(32)
-	}
+	// 密码只能由程序启动时自动生成，不允许通过命令行参数传入
+	password = genPassword(32)
 
 	abs, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -307,44 +433,35 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// cleanStart 时清空根目录内容（保留目录本身）
-	if cleanStart {
-		entries, err := os.ReadDir(rootDir)
-		if err != nil {
-			log.Printf("clean: read dir %s failed: %v", rootDir, err)
-		} else {
-			for _, e := range entries {
-				if err := os.RemoveAll(filepath.Join(rootDir, e.Name())); err != nil {
-					log.Printf("clean: remove %s failed: %v", e.Name(), err)
-				}
-			}
-			log.Printf("cleaned root dir: %s", rootDir)
-		}
+	// 启动时交互询问是否清空 rootDir
+	if askClean(rootDir) {
+		cleanDir(rootDir)
 	}
 
 	log.Printf("app started")
 	// 自动探测本机对外 IP：优先读取局域网地址，找不到再回退为 <server-ip> 占位符
 	ip := detectIP()
 	if ip == "" {
-		log.Printf("address: http://<server-ip>:%s", port)
-		log.Printf("browse/download:  http://<server-ip>:%s/", port)
-		log.Printf("download: curl -u user:%s -O http://<server-ip>:%s/files/<file>", password, port)
-		log.Printf("upload:   curl -u user:%s -T <file> http://<server-ip>:%s/<name>", password, port)
+		log.Printf("address: https://<server-ip>:%s", port)
 	} else {
-		log.Printf("address: http://%s:%s", ip, port)
-		log.Printf("browse/download:  http://%s:%s/", ip, port)
-		log.Printf("download: curl -u user:%s -O http://%s:%s/files/<file>", password, ip, port)
-		log.Printf("upload:   curl -u user:%s -T <file> http://%s:%s/<name>", password, ip, port)
+		log.Printf("address: https://%s:%s", ip, port)
 	}
-	log.Printf("username: any (e.g. user)")
 	log.Printf("password: %s", password)
 	log.Printf("root: %s", rootDir)
-	log.Printf("--- usage examples ---")
 
+	// 加载内嵌的 TLS 证书与私钥
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		log.Fatalf("load embedded TLS cert failed: %v", err)
+	}
 	srv := &http.Server{
 		Addr:           ":" + port,
 		Handler:        http.HandlerFunc(handler),
 		MaxHeaderBytes: 1 << 20,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		},
 	}
 
 	// 解析时长，d=0 表示一直运行
@@ -362,7 +479,7 @@ func main() {
 
 	done := make(chan struct{})
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
 	}()
