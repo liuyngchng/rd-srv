@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>File Share</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<h2>文件上传 / 下载</h2>
+<div id="up"></div>
+<form id="f">
+<input type="file" id="file" multiple required>
+<button type="submit">上传</button>
+<button type="button" id="stop">停止</button>
+</form>
+<div id="prog" style="display:none"><div id="bar"></div></div>
+<p id="msg"></p>
+<h3>已上传文件</h3>
+<p><button type="button" id="refresh">刷新列表</button></p>
+<table>
+<tr><th>文件名</th><th>大小</th><th>操作</th></tr>
+<tbody id="flist"></tbody>
+</table>
+<noscript><p><a href="/">重新连接</a></p></noscript>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -6,10 +6,10 @@ import (
 	"crypto/tls"
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"html"
 	"io"
 	"log"
 	"math/big"
@@ -30,6 +30,18 @@ var certPEM []byte
 
 //go:embed key.pem
 var keyPEM []byte
+
+// 前端静态资源由独立文件维护（可正常使用编辑器高亮/lint/模板字符串），
+// 编译时通过 go:embed 打包进二进制，仍是单文件部署。
+//
+//go:embed index.html
+var indexHTML []byte
+
+//go:embed app.js
+var appJS []byte
+
+//go:embed style.css
+var styleCSS []byte
 
 var (
 	port      string
@@ -201,10 +213,16 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/" && r.Method == http.MethodGet:
 		serveIndex(w, r)
+	case r.URL.Path == "/app.js" && r.Method == http.MethodGet:
+		serveStatic(w, r, appJS, "application/javascript; charset=utf-8")
+	case r.URL.Path == "/style.css" && r.Method == http.MethodGet:
+		serveStatic(w, r, styleCSS, "text/css; charset=utf-8")
 	case r.URL.Path == "/upload" && r.Method == http.MethodPost:
 		handleUpload(w, r)
 	case r.URL.Path == "/upload" && r.Method == http.MethodHead:
 		handleUploadOffset(w, r)
+	case r.URL.Path == "/list" && r.Method == http.MethodGet:
+		handleList(w, r)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
 		handleDownload(w, r)
 	case r.Method == http.MethodPut:
@@ -214,122 +232,15 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveIndex 首页：上传表单 + 文件列表
+// serveIndex 首页：上传表单 + 文件列表（列表由前端调 /list 渲染）。
 func serveIndex(w http.ResponseWriter, r *http.Request) {
-	entries, err := os.ReadDir(rootDir)
-	if err != nil {
-		http.Error(w, "Read dir failed", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprint(w, `<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>File Share</title>
-<style>
-body{font-family:sans-serif;max-width:800px;margin:40px auto;padding:0 20px}
-table{width:100%;border-collapse:collapse;margin-top:20px}
-td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}
-#bar{height:20px;background:#4caf50;width:0;transition:width .2s}
-#prog{background:#eee;width:100%;margin-top:10px}
-</style></head><body>
-<h2>文件上传 / 下载</h2>
-<form id="f">
-<input type="file" id="file" multiple required>
-<button type="submit">上传</button>
-</form>
-<div id="prog" style="display:none"><div id="bar"></div></div>
-<p id="msg"></p>
-<h3>已上传文件</h3>
-<table><tr><th>文件名</th><th>大小</th><th>操作</th></tr>`)
+	serveStatic(w, r, indexHTML, "text/html; charset=utf-8")
+}
 
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, _ := e.Info()
-		name := html.EscapeString(e.Name())
-		fmt.Fprintf(w, `<tr><td>%s</td><td>%d</td>
-<td><a href="/files/%s" download>下载</a></td></tr>`,
-			name, info.Size(), name)
-	}
-	fmt.Fprint(w, `</table>
-<script>
-const form=document.getElementById('f');
-const fileInput=document.getElementById('file');
-const bar=document.getElementById('bar');
-const prog=document.getElementById('prog');
-const msg=document.getElementById('msg');
-const fmtSpeed=s=>{
-  s=s||0;
-  if(s<1024)return s.toFixed(0)+' B/s';
-  if(s<1048576)return (s/1024).toFixed(1)+' KB/s';
-  return (s/1048576).toFixed(1)+' MB/s';
-};
-const fmtETA=s=>{
-  if(!isFinite(s)||s<=0)return '';
-  s=Math.round(s);
-  if(s<60)return s+' 秒';
-  if(s<3600)return Math.floor(s/60)+' 分 '+Math.round(s%60)+' 秒';
-  return Math.floor(s/3600)+' 小时 '+Math.round((s%3600)/60)+' 分';
-};
-const uploadFile=async(file)=>{
-  const name=file.name;
-  // 先查服务端已有大小，判断是否续传
-  let serverSize=0;
-  try{
-    serverSize=await new Promise((resolve)=>{
-      const h=new XMLHttpRequest();
-      h.open('HEAD','/upload?name='+encodeURIComponent(name));
-      h.onload=()=>{
-        const v=parseInt(h.getResponseHeader('X-Offset')||'0',10);
-        resolve(isFinite(v)&&v>0?v:0);
-      };
-      h.onerror=()=>resolve(0);
-      h.send();
-    });
-  }catch(e){serverSize=0;}
-  // 服务端已有且小于本文件大小 => 续传；否则从头覆盖上传
-  const offset=(serverSize>0&&serverSize<file.size)?serverSize:0;
-  bar.style.width=(offset/file.size*100)+'%';
-  msg.textContent=(offset>0?'检测到已上传 '+offset+' 字节，续传: ':'正在上传: ')+name;
-  const start=Date.now();
-  let lastLoaded=0,lastTime=start,smoothSpeed=0;
-  await new Promise((resolve,reject)=>{
-    const xhr=new XMLHttpRequest();
-    xhr.open('POST','/upload?name='+encodeURIComponent(name)+'&offset='+offset);
-    xhr.setRequestHeader('X-Requested-With','XMLHttpRequest');
-    xhr.upload.onprogress=(ev)=>{
-      if(!ev.lengthComputable)return;
-      const loaded=offset+ev.loaded;
-      bar.style.width=(loaded/file.size*100)+'%';
-      const now=Date.now(),dt=now-lastTime;
-      if(dt>200){
-        const inst=(ev.loaded-lastLoaded)/(dt/1000);
-        // 平滑速度：新采样占 0.3，旧值占 0.7，避免瞬时抖动导致 ETA 跳变
-        smoothSpeed=smoothSpeed?0.7*smoothSpeed+0.3*inst:inst;
-        lastLoaded=ev.loaded;lastTime=now;
-        const remain=file.size-loaded;
-        const eta=fmtETA(remain/smoothSpeed);
-        msg.textContent='正在上传: '+name+' — '+fmtSpeed(smoothSpeed)+(eta?' · 预计 '+eta:'');
-      }
-    };
-    xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('HTTP '+xhr.status));
-    xhr.onerror=()=>reject(new Error('网络中断，重新上传可续传'));
-    xhr.send(file.slice(offset));
-  }).then(()=>{
-    msg.textContent=name+' 上传完成 ('+fmtSpeed(file.size/((Date.now()-start)/1000))+')';
-  }).catch(err=>{msg.textContent=name+' 上传失败: '+err.message;});
-};
-form.onsubmit=async(e)=>{
-  e.preventDefault();
-  if(!fileInput.files.length)return;
-  prog.style.display='block';
-  for(const file of fileInput.files){
-    await uploadFile(file);
-  }
-  msg.textContent='全部上传完成';
-  setTimeout(()=>location.reload(),800);
-};
-</script></body></html>`)
+// serveStatic 输出内嵌的静态资源。
+func serveStatic(w http.ResponseWriter, r *http.Request, data []byte, contentType string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Write(data)
 }
 
 const (
@@ -439,6 +350,34 @@ func handleUploadOffset(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Offset", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
+}
+
+// fileInfo 文件列表接口返回的单个文件信息。
+type fileInfo struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+// handleList GET /list 返回文件列表 JSON，供上传完成后原地刷新列表（不整页刷新）。
+func handleList(w http.ResponseWriter, r *http.Request) {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		http.Error(w, "Read dir failed", http.StatusInternalServerError)
+		return
+	}
+	list := make([]fileInfo, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		list = append(list, fileInfo{Name: e.Name(), Size: info.Size()})
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(list)
 }
 
 // handlePut 支持 curl -T 命令行上传
