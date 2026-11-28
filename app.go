@@ -264,6 +264,13 @@ const fmtSpeed=s=>{
   if(s<1048576)return (s/1024).toFixed(1)+' KB/s';
   return (s/1048576).toFixed(1)+' MB/s';
 };
+const fmtETA=s=>{
+  if(!isFinite(s)||s<=0)return '';
+  s=Math.round(s);
+  if(s<60)return s+' 秒';
+  if(s<3600)return Math.floor(s/60)+' 分 '+Math.round(s%60)+' 秒';
+  return Math.floor(s/3600)+' 小时 '+Math.round((s%3600)/60)+' 分';
+};
 const uploadFile=async(file)=>{
   const name=file.name;
   // 先查服务端已有大小，判断是否续传
@@ -285,19 +292,24 @@ const uploadFile=async(file)=>{
   bar.style.width=(offset/file.size*100)+'%';
   msg.textContent=(offset>0?'检测到已上传 '+offset+' 字节，续传: ':'正在上传: ')+name;
   const start=Date.now();
-  let lastLoaded=0,lastTime=start;
+  let lastLoaded=0,lastTime=start,smoothSpeed=0;
   await new Promise((resolve,reject)=>{
     const xhr=new XMLHttpRequest();
     xhr.open('POST','/upload?name='+encodeURIComponent(name)+'&offset='+offset);
     xhr.setRequestHeader('X-Requested-With','XMLHttpRequest');
     xhr.upload.onprogress=(ev)=>{
       if(!ev.lengthComputable)return;
-      bar.style.width=((offset+ev.loaded)/file.size*100)+'%';
+      const loaded=offset+ev.loaded;
+      bar.style.width=(loaded/file.size*100)+'%';
       const now=Date.now(),dt=now-lastTime;
       if(dt>200){
-        const speed=(ev.loaded-lastLoaded)/(dt/1000);
+        const inst=(ev.loaded-lastLoaded)/(dt/1000);
+        // 平滑速度：新采样占 0.3，旧值占 0.7，避免瞬时抖动导致 ETA 跳变
+        smoothSpeed=smoothSpeed?0.7*smoothSpeed+0.3*inst:inst;
         lastLoaded=ev.loaded;lastTime=now;
-        msg.textContent='正在上传: '+name+' — '+fmtSpeed(speed);
+        const remain=file.size-loaded;
+        const eta=fmtETA(remain/smoothSpeed);
+        msg.textContent='正在上传: '+name+' — '+fmtSpeed(smoothSpeed)+(eta?' · 预计 '+eta:'');
       }
     };
     xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('HTTP '+xhr.status));
