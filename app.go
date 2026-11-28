@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	_ "embed"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"html"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,45 +53,81 @@ func genPassword(n int) string {
 	return string(b)
 }
 
-// authLimiter 记录登录失败次数，失败 3 次后禁止登录，只能重启服务恢复
+// authLimiter 按来源 IP 记录登录失败次数。
+// 同一 IP 在 failWindow 内失败达到 maxAuthFailures 次后，锁定 lockDuration，
+// 时间到自动解锁；成功登录会清空该 IP 的记录。这样既防暴力破解，也不会被
+// 攻击者用几次错误密码把服务永久锁死。
 type authLimiter struct {
 	mu       sync.Mutex
-	failures int
-	lockedFlag bool
+	attempts map[string]*authAttempt
 }
 
-func (l *authLimiter) isLocked() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.lockedFlag
+type authAttempt struct {
+	failures    int
+	lastSeen    time.Time
+	lockedUntil time.Time
 }
 
-func (l *authLimiter) recordFailure() bool {
+const (
+	maxAuthFailures = 5
+	failWindow      = 15 * time.Minute
+	lockDuration    = 15 * time.Minute
+)
+
+func newAuthLimiter() *authLimiter {
+	return &authLimiter{attempts: make(map[string]*authAttempt)}
+}
+
+func (l *authLimiter) isLocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.failures++
-	if l.failures >= maxAuthFailures {
-		l.lockedFlag = true
+	a := l.attempts[ip]
+	if a == nil {
+		return false
 	}
-	return l.lockedFlag
+	if !a.lockedUntil.IsZero() {
+		if time.Now().Before(a.lockedUntil) {
+			return true
+		}
+		delete(l.attempts, ip)
+	}
+	return false
 }
 
-func (l *authLimiter) reset() {
+// recordFailure 记录一次失败，若达到阈值则锁定该 IP 并返回 true。
+func (l *authLimiter) recordFailure(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.failures = 0
-	l.lockedFlag = false
+	now := time.Now()
+	a := l.attempts[ip]
+	if a == nil || now.Sub(a.lastSeen) > failWindow {
+		a = &authAttempt{}
+		l.attempts[ip] = a
+	}
+	a.lastSeen = now
+	a.failures++
+	if a.failures >= maxAuthFailures {
+		a.lockedUntil = now.Add(lockDuration)
+		a.failures = 0
+		return true
+	}
+	return false
 }
 
-const maxAuthFailures = 3
+func (l *authLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.attempts, ip)
+}
 
-var limiter = &authLimiter{}
+var limiter = newAuthLimiter()
 
 // checkAuth 校验 Basic Auth，用户名必须为 rd，密码比对 password。
 // 连续失败 3 次后锁定，需重启服务才能再次登录。
 func checkAuth(w http.ResponseWriter, r *http.Request) bool {
-	if limiter.isLocked() {
-		http.Error(w, "Too many failed logins, restart service to unlock", http.StatusForbidden)
+	ip := clientIP(r)
+	if limiter.isLocked(ip) {
+		http.Error(w, "Too many failed logins, try again later", http.StatusForbidden)
 		return false
 	}
 	auth := r.Header.Get("Authorization")
@@ -122,18 +160,26 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	userOK := subtle.ConstantTimeCompare([]byte(gotUser), []byte("rd")) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(gotPass), []byte(password)) == 1
 	if !userOK || !passOK {
-		locked := limiter.recordFailure()
-		if locked {
-			log.Printf("auth: too many failed logins, locked until restart")
-			http.Error(w, "Too many failed logins, restart service to unlock", http.StatusForbidden)
+		if limiter.recordFailure(ip) {
+			log.Printf("auth: too many failed logins from %s, locked for %s", ip, lockDuration)
+			http.Error(w, "Too many failed logins, try again later", http.StatusForbidden)
 			return false
 		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="File Share"`)
 		http.Error(w, "Wrong username or password", http.StatusUnauthorized)
 		return false
 	}
-	limiter.reset()
+	limiter.reset(ip)
 	return true
+}
+
+// clientIP 从 RemoteAddr 提取客户端 IP（去掉端口），用于按 IP 限流。
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // safePath 防止路径穿越
@@ -157,6 +203,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		serveIndex(w, r)
 	case r.URL.Path == "/upload" && r.Method == http.MethodPost:
 		handleUpload(w, r)
+	case r.URL.Path == "/upload" && r.Method == http.MethodHead:
+		handleUploadOffset(w, r)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
 		handleDownload(w, r)
 	case r.Method == http.MethodPut:
@@ -216,34 +264,55 @@ const fmtSpeed=s=>{
   if(s<1048576)return (s/1024).toFixed(1)+' KB/s';
   return (s/1048576).toFixed(1)+' MB/s';
 };
+const uploadFile=async(file)=>{
+  const name=file.name;
+  // 先查服务端已有大小，判断是否续传
+  let serverSize=0;
+  try{
+    serverSize=await new Promise((resolve)=>{
+      const h=new XMLHttpRequest();
+      h.open('HEAD','/upload?name='+encodeURIComponent(name));
+      h.onload=()=>{
+        const v=parseInt(h.getResponseHeader('X-Offset')||'0',10);
+        resolve(isFinite(v)&&v>0?v:0);
+      };
+      h.onerror=()=>resolve(0);
+      h.send();
+    });
+  }catch(e){serverSize=0;}
+  // 服务端已有且小于本文件大小 => 续传；否则从头覆盖上传
+  const offset=(serverSize>0&&serverSize<file.size)?serverSize:0;
+  bar.style.width=(offset/file.size*100)+'%';
+  msg.textContent=(offset>0?'检测到已上传 '+offset+' 字节，续传: ':'正在上传: ')+name;
+  const start=Date.now();
+  let lastLoaded=0,lastTime=start;
+  await new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/upload?name='+encodeURIComponent(name)+'&offset='+offset);
+    xhr.setRequestHeader('X-Requested-With','XMLHttpRequest');
+    xhr.upload.onprogress=(ev)=>{
+      if(!ev.lengthComputable)return;
+      bar.style.width=((offset+ev.loaded)/file.size*100)+'%';
+      const now=Date.now(),dt=now-lastTime;
+      if(dt>200){
+        const speed=(ev.loaded-lastLoaded)/(dt/1000);
+        lastLoaded=ev.loaded;lastTime=now;
+        msg.textContent='正在上传: '+name+' — '+fmtSpeed(speed);
+      }
+    };
+    xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('HTTP '+xhr.status));
+    xhr.onerror=()=>reject(new Error('网络中断，重新上传可续传'));
+    xhr.send(file.slice(offset));
+  }).then(()=>{
+    msg.textContent=name+' 上传完成 ('+fmtSpeed(file.size/((Date.now()-start)/1000))+')';
+  }).catch(err=>{msg.textContent=name+' 上传失败: '+err.message;});
+};
 form.onsubmit=async(e)=>{
   e.preventDefault();
   if(!fileInput.files.length)return;
   prog.style.display='block';
   for(const file of fileInput.files){
-    msg.textContent='正在上传: '+file.name;
-    bar.style.width='0';
-    const start=Date.now();
-    let lastLoaded=0,lastTime=start;
-    await new Promise((resolve,reject)=>{
-      const xhr=new XMLHttpRequest();
-      xhr.open('POST','/upload?name='+encodeURIComponent(file.name));
-      xhr.upload.onprogress=(ev)=>{
-        if(!ev.lengthComputable)return;
-        bar.style.width=(ev.loaded/ev.total*100)+'%';
-        const now=Date.now(),dt=now-lastTime;
-        if(dt>200){
-          const speed=(ev.loaded-lastLoaded)/(dt/1000);
-          lastLoaded=ev.loaded;lastTime=now;
-          msg.textContent='正在上传: '+file.name+' — '+fmtSpeed(speed);
-        }
-      };
-      xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error('HTTP '+xhr.status));
-      xhr.onerror=()=>reject(new Error('network error'));
-      xhr.send(file);
-    }).then(()=>{
-      msg.textContent=file.name+' 上传完成 ('+fmtSpeed(file.size/((Date.now()-start)/1000))+')';
-    }).catch(err=>{msg.textContent='上传失败: '+err.message;});
+    await uploadFile(file);
   }
   msg.textContent='全部上传完成';
   setTimeout(()=>location.reload(),800);
@@ -251,9 +320,33 @@ form.onsubmit=async(e)=>{
 </script></body></html>`)
 }
 
+const (
+	maxUploadBytes       = 10 << 30 // 单文件上传上限 10 GiB
+	maxConcurrentUploads = 4        // 同时进行中的上传数上限
+)
+
+var uploadSem = make(chan struct{}, maxConcurrentUploads)
+
+// acquireUpload 占用一个上传槽位；槽位已满返回 false。
+func acquireUpload() bool {
+	select {
+	case uploadSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func releaseUpload() { <-uploadSem }
+
 // handleUpload 处理 POST /upload?name=xxx，直接请求体流式写文件
 // 注意：前端用 XHR 直接把 file 作为 body 发送（非 multipart），服务端无需解析 multipart，最简单高效
 func handleUpload(w http.ResponseWriter, r *http.Request) {
+	// CSRF 防护：浏览器跨站表单无法携带自定义头，同源页面由前端显式设置。
+	if r.Header.Get("X-Requested-With") == "" {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		http.Error(w, "missing name", http.StatusBadRequest)
@@ -261,25 +354,79 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	// 只取 basename，防止路径穿越
 	name = filepath.Base(name)
-	if name == "." || name == "/" || name == "" {
+	if name == "." || name == "/" || name == "" || name == ".." {
+		http.Error(w, "invalid name", http.StatusBadRequest)
+		return
+	}
+	// offset=0 表示从头覆盖上传；offset>0 表示从该偏移续传
+	offset := int64(0)
+	if o := r.URL.Query().Get("offset"); o != "" {
+		v, err := strconv.ParseInt(o, 10, 64)
+		if err != nil || v < 0 {
+			http.Error(w, "invalid offset", http.StatusBadRequest)
+			return
+		}
+		offset = v
+	}
+	if offset >= maxUploadBytes {
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if !acquireUpload() {
+		http.Error(w, "too many concurrent uploads", http.StatusTooManyRequests)
+		return
+	}
+	defer releaseUpload()
+	full := filepath.Join(rootDir, name)
+	log.Printf("Upload start: %s (offset %d)", full, offset)
+	var f *os.File
+	var err error
+	if offset > 0 {
+		// 续传：打开已存在文件，跳到 offset 处继续写
+		f, err = os.OpenFile(full, os.O_WRONLY, 0644)
+		if err == nil {
+			_, err = f.Seek(offset, io.SeekStart)
+		}
+	} else {
+		// 覆盖上传：截断重建
+		f, err = os.Create(full)
+	}
+	if err != nil {
+		http.Error(w, "open failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	// 剩余空间 = 单文件上限 - 已传字节数
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes-offset)
+	written, err := io.Copy(f, r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "write failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	log.Printf("Upload done: %s (%d bytes this request, total %d)", full, written, offset+written)
+	fmt.Fprintf(w, "OK %d\n", written)
+}
+
+// handleUploadOffset HEAD /upload?name=xxx 返回服务端已有大小（供断点续传查询）。
+func handleUploadOffset(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	name = filepath.Base(name)
+	if name == "." || name == "/" || name == "" || name == ".." {
 		http.Error(w, "invalid name", http.StatusBadRequest)
 		return
 	}
 	full := filepath.Join(rootDir, name)
-	log.Printf("Upload start: %s", full)
-	f, err := os.Create(full)
-	if err != nil {
-		http.Error(w, "create failed: "+err.Error(), http.StatusInternalServerError)
-		return
+	var size int64
+	if info, err := os.Stat(full); err == nil && !info.IsDir() {
+		size = info.Size()
 	}
-	defer f.Close()
-	written, err := io.Copy(f, r.Body)
-	if err != nil {
-		http.Error(w, "write failed: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("Upload done: %s (%d bytes)", full, written)
-	fmt.Fprintf(w, "OK %d\n", written)
+	w.Header().Set("X-Offset", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
 }
 
 // handlePut 支持 curl -T 命令行上传
@@ -289,6 +436,11 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	if !acquireUpload() {
+		http.Error(w, "too many concurrent uploads", http.StatusTooManyRequests)
+		return
+	}
+	defer releaseUpload()
 	log.Printf("Upload start: %s", full)
 	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 		http.Error(w, "mkdir failed", http.StatusInternalServerError)
@@ -300,8 +452,14 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	written, err := io.Copy(f, r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "write failed", http.StatusInternalServerError)
 		return
 	}
@@ -335,6 +493,9 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("Download start: %s (%d bytes)", full, info.Size())
+	// 强制下载而非内联渲染，防止上传的 HTML 在同源下执行脚本
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "attachment")
 	// ServeFile 自动处理 Range / Content-Disposition 等
 	cw := &countingWriter{ResponseWriter: w}
 	http.ServeFile(cw, r, full)
@@ -477,7 +638,11 @@ func main() {
 		Addr:           ":" + port,
 		Handler:        http.HandlerFunc(handler),
 		MaxHeaderBytes: 1 << 20,
-		ErrorLog:       log.New(&filterWriter{w: log.Writer()}, "", 0),
+		// 防 slowloris：限制读请求头的时长；空闲连接及时回收。
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// 不设 ReadTimeout/WriteTimeout：大文件慢速上传/下载会超过固定时长被误杀。
+		ErrorLog: log.New(&filterWriter{w: log.Writer()}, "", 0),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,
