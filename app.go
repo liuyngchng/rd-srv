@@ -10,16 +10,20 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var (
-	port     string
-	password string
-	rootDir  string
+	port       string
+	password   string
+	rootDir    string
+	cleanStart bool
+	duration   string
 )
 
 // genPassword 生成 12 位随机字母数字密码
@@ -251,14 +255,47 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
+// detectIP 探测本机对外可访问的 IP 地址。
+// 优先返回非回环的局域网 IPv4 地址；找不到则回退为回环地址（127.0.0.1）。
+func detectIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	var loopback string
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipNet.IP
+		if ip.IsLoopback() {
+			if loopback == "" {
+				loopback = ip.String()
+			}
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
+	}
+	if loopback != "" {
+		return loopback
+	}
+	return "127.0.0.1"
+}
+
 func main() {
-	flag.StringVar(&port, "port", "8000", "listen port")
+	log.SetFlags(log.Ltime)
+	flag.StringVar(&port, "port", "21006", "listen port")
 	flag.StringVar(&password, "pass", "", "access password (empty = auto-generate)")
-	flag.StringVar(&rootDir, "root", ".", "root directory to serve")
+	flag.StringVar(&rootDir, "root", "/tmp/share", "root directory to serve")
+	flag.BoolVar(&cleanStart, "clean", false, "clean the root directory on startup")
+	flag.StringVar(&duration, "duration", "5h", "auto-stop after this duration (0 = run forever)")
 	flag.Parse()
 
 	if password == "" {
-		password = genPassword(12)
+		password = genPassword(32)
 	}
 
 	abs, err := filepath.Abs(rootDir)
@@ -270,20 +307,78 @@ func main() {
 		log.Fatal(err)
 	}
 
-	log.Printf("==========================================")
-	log.Printf(" 文件服务器已启动")
-	log.Printf(" 地址: http://<服务器IP>:%s", port)
-	log.Printf(" 用户名: 任意（如 user）")
-	log.Printf(" 密码: %s", password)
-	log.Printf(" 根目录: %s", rootDir)
-	log.Printf("==========================================")
+	// cleanStart 时清空根目录内容（保留目录本身）
+	if cleanStart {
+		entries, err := os.ReadDir(rootDir)
+		if err != nil {
+			log.Printf("clean: read dir %s failed: %v", rootDir, err)
+		} else {
+			for _, e := range entries {
+				if err := os.RemoveAll(filepath.Join(rootDir, e.Name())); err != nil {
+					log.Printf("clean: remove %s failed: %v", e.Name(), err)
+				}
+			}
+			log.Printf("cleaned root dir: %s", rootDir)
+		}
+	}
+
+	log.Printf("app started")
+	// 自动探测本机对外 IP：优先读取局域网地址，找不到再回退为 <server-ip> 占位符
+	ip := detectIP()
+	if ip == "" {
+		log.Printf("address: http://<server-ip>:%s", port)
+		log.Printf("browse/download:  http://<server-ip>:%s/", port)
+		log.Printf("download: curl -u user:%s -O http://<server-ip>:%s/files/<file>", password, port)
+		log.Printf("upload:   curl -u user:%s -T <file> http://<server-ip>:%s/<name>", password, port)
+	} else {
+		log.Printf("address: http://%s:%s", ip, port)
+		log.Printf("browse/download:  http://%s:%s/", ip, port)
+		log.Printf("download: curl -u user:%s -O http://%s:%s/files/<file>", password, ip, port)
+		log.Printf("upload:   curl -u user:%s -T <file> http://%s:%s/<name>", password, ip, port)
+	}
+	log.Printf("username: any (e.g. user)")
+	log.Printf("password: %s", password)
+	log.Printf("root: %s", rootDir)
+	log.Printf("--- usage examples ---")
 
 	srv := &http.Server{
 		Addr:           ":" + port,
 		Handler:        http.HandlerFunc(handler),
 		MaxHeaderBytes: 1 << 20,
 	}
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatal(err)
+
+	// 解析时长，d=0 表示一直运行
+	var d time.Duration
+	if duration != "" && duration != "0" {
+		var err error
+		d, err = time.ParseDuration(duration)
+		if err != nil {
+			log.Fatalf("invalid -duration %q: %v", duration, err)
+		}
+		if d <= 0 {
+			log.Fatalf("invalid -duration %q: must be positive", duration)
+		}
 	}
+
+	done := make(chan struct{})
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+
+	if d > 0 {
+		log.Printf("auto-stop after %s", d)
+		go func() {
+			<-time.After(d)
+			log.Printf("duration %s reached, shutting down...", d)
+			close(done)
+		}()
+	}
+
+	<-done
+	if err := srv.Close(); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+	log.Printf("stopped")
 }
