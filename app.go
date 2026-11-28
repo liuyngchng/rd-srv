@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
@@ -31,10 +30,11 @@ var certPEM []byte
 var keyPEM []byte
 
 var (
-	port     string
-	password string
-	rootDir  string
-	duration string
+	port      string
+	password  string
+	rootDir   string
+	duration  string
+	cleanFlag bool
 )
 
 // genPassword 生成 12 位随机字母数字密码
@@ -266,6 +266,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	full := filepath.Join(rootDir, name)
+	log.Printf("Upload start: %s", full)
 	f, err := os.Create(full)
 	if err != nil {
 		http.Error(w, "create failed: "+err.Error(), http.StatusInternalServerError)
@@ -277,7 +278,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "write failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	log.Printf("Uploaded %s (%d bytes)", full, written)
+	log.Printf("Upload done: %s (%d bytes)", full, written)
 	fmt.Fprintf(w, "OK %d\n", written)
 }
 
@@ -288,6 +289,7 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	log.Printf("Upload start: %s", full)
 	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 		http.Error(w, "mkdir failed", http.StatusInternalServerError)
 		return
@@ -303,7 +305,7 @@ func handlePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "write failed", http.StatusInternalServerError)
 		return
 	}
-	log.Printf("PUT %s (%d bytes)", full, written)
+	log.Printf("Upload done: %s (%d bytes)", full, written)
 	w.WriteHeader(http.StatusCreated)
 	fmt.Fprintf(w, "Saved %d bytes\n", written)
 }
@@ -332,26 +334,23 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	log.Printf("Download start: %s (%d bytes)", full, info.Size())
 	// ServeFile 自动处理 Range / Content-Disposition 等
-	http.ServeFile(w, r, full)
+	cw := &countingWriter{ResponseWriter: w}
+	http.ServeFile(cw, r, full)
+	log.Printf("Download done: %s (%d bytes sent)", full, cw.n)
 }
 
-// askClean 通过控制台询问用户是否清空 dir，Y 返回 true，N 返回 false。
-func askClean(dir string) bool {
-	fmt.Printf("清空目录 %s ? (Y/N): ", dir)
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		log.Printf("clean: read input failed: %v, keep files", err)
-		return false
-	}
-	ans := strings.ToUpper(strings.TrimSpace(line))
-	switch ans {
-	case "Y", "YES":
-		return true
-	default:
-		return false
-	}
+// countingWriter 包装 http.ResponseWriter，统计实际写入的字节数
+type countingWriter struct {
+	http.ResponseWriter
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // cleanDir 清空 dir 下所有内容（保留 dir 本身），并打印删除清单。
@@ -414,12 +413,32 @@ func detectIP() string {
 	return "127.0.0.1"
 }
 
+// filterWriter 过滤掉 http.Server 内部的噪音日志（例如自签名证书导致的
+// "TLS handshake error ... unknown certificate"），其余内容原样透传。
+type filterWriter struct {
+	w io.Writer
+}
+
+func (f *filterWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "TLS handshake error") {
+		return len(p), nil
+	}
+	return f.w.Write(p)
+}
+
 func main() {
 	log.SetFlags(log.Ltime)
 	flag.StringVar(&port, "port", "21006", "listen port")
 	flag.StringVar(&rootDir, "root", "/tmp/share", "root directory to serve")
 	flag.StringVar(&duration, "duration", "5h", "auto-stop after this duration (0 = run forever)")
+	flag.BoolVar(&cleanFlag, "c", false, "clear root directory on startup")
 	flag.Parse()
+
+	// 打印用法说明
+	log.Printf("usage: %s [-port 21006] [-root /tmp/share] [-duration 5h] [-c]", os.Args[0])
+	log.Printf("  default: keep files in root directory")
+	log.Printf("  -c:      clear root directory before serving")
+	log.Printf("  -duration 0: run forever")
 
 	// 密码只能由程序启动时自动生成，不允许通过命令行参数传入
 	password = genPassword(32)
@@ -433,8 +452,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 启动时交互询问是否清空 rootDir
-	if askClean(rootDir) {
+	// 仅在指定 -c 时清空 rootDir
+	if cleanFlag {
 		cleanDir(rootDir)
 	}
 
@@ -458,6 +477,7 @@ func main() {
 		Addr:           ":" + port,
 		Handler:        http.HandlerFunc(handler),
 		MaxHeaderBytes: 1 << 20,
+		ErrorLog:       log.New(&filterWriter{w: log.Writer()}, "", 0),
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,
