@@ -1,4 +1,6 @@
 body{font-family:sans-serif;max-width:800px;margin:40px auto;padding:0 20px}
+#title-row{display:flex;align-items:baseline;gap:20px}
+#title-row h2{margin:0}
 #expire{color:#c62828;font-weight:bold;margin:12px 0}
 table{width:100%;border-collapse:collapse;margin-top:20px}
 td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}
@@ -12,3 +14,10 @@ td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}
 .q-size{color:#888;font-size:12px;margin-left:auto;white-space:nowrap}
 #log{list-style:none;padding:0;margin:12px 0}
 #log li{padding:4px 0;border-bottom:1px solid #eee}
+#uploading{margin-top:16px}
+#uploading h3{margin:0 0 8px}
+#active-name{font-weight:bold;margin-bottom:8px}
+#active-detail{color:#555;font-size:14px;margin-top:6px}
+.qcount{color:#888;font-weight:normal;font-size:13px;margin-left:6px}
+#refresh{margin-left:12px;font-size:13px;font-weight:normal;vertical-align:middle}
+#stop{margin-left:12px}

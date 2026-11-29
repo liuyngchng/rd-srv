@@ -6,23 +6,29 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="title-row">
 <h2>文件上传 / 下载</h2>
 <div id="expire"></div>
+</div>
 <div id="up"></div>
 <form id="f">
 <input type="file" id="file" multiple required>
 <button type="submit">上传</button>
 <button type="button" id="stop">停止</button>
 </form>
-<div id="prog" style="display:none"><div id="bar"></div></div>
-<p id="msg"></p>
+<div id="uploading" style="display:none">
+<h3>上传中</h3>
+<div id="active-name"></div>
+<div id="prog"><div id="bar"></div></div>
+<div id="active-detail"></div>
+</div>
 <div id="qbox" style="display:none">
-<h3>上传队列</h3>
+<h3>上传队列 <span id="qcount" class="qcount"></span></h3>
 <ul id="qlist"></ul>
 </div>
+<p id="msg"></p>
 <ul id="log"></ul>
-<h3>已上传文件</h3>
-<p><button type="button" id="refresh">刷新列表</button></p>
+<h3>已上传文件 <button type="button" id="refresh">刷新列表</button></h3>
 <table>
 <tr><th>文件名</th><th>大小</th><th>操作</th></tr>
 <tbody id="flist"></tbody>
