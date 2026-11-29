@@ -14,8 +14,9 @@ if [ ! -f cert.pem ] || [ ! -f key.pem ]; then
     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 fi
 
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GARBLE" -literals -tiny build -o app-linux-amd64 app.go
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GARBLE" -literals -tiny build -o rd-srv-linux-amd64 app.go
 
-tar -cf app-linux-amd64.tar app-linux-amd64
+rm -f rd-srv-linux.*.tar.gz
+tar -czf "rd-srv-linux.$(date +%Y%m%d%H%M%S).tar.gz" rd-srv-linux-amd64
 
-echo "build OK: app-linux-amd64"
+echo "build OK: rd-srv-linux-amd64"

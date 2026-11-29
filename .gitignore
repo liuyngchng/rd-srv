@@ -1,6 +1,8 @@
 # 编译产物(静态二进制,架构后缀区分)
 /app
 /app-*
+/rd-srv-linux-*
+/rd-srv-linux.*
 
 # TLS 证书私钥（build.sh 自动生成，勿提交）
 /cert.pem
