@@ -4,6 +4,7 @@ const bar = document.getElementById('bar');
 const prog = document.getElementById('prog');
 const msg = document.getElementById('msg');
 const upBox = document.getElementById('up');
+const expireBox = document.getElementById('expire');
 
 const setProgress = (file, loaded) => {
   const p = Math.min(100, Math.round(loaded / file.size * 100));
@@ -24,6 +25,34 @@ const showUp = () => {
 const esc = s => String(s).replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[c]));
+
+// 根据服务端返回的失效时刻，在页面顶部显示实时倒计时 "HH:mm:ss 后将失效"。
+const renderExpire = (expiresAt) => {
+  if (!expireBox) return;
+  if (!expiresAt) { expireBox.textContent = ''; return; }
+  const tick = () => {
+    const remain = Math.floor(expiresAt - Date.now() / 1000);
+    if (remain <= 0) {
+      expireBox.textContent = '服务即将失效';
+      return;
+    }
+    const h = String(Math.floor(remain / 3600)).padStart(2, '0');
+    const m = String(Math.floor((remain % 3600) / 60)).padStart(2, '0');
+    const s = String(remain % 60).padStart(2, '0');
+    expireBox.textContent = `${h}:${m}:${s} 后将失效`;
+  };
+  tick();
+  setInterval(tick, 1000);
+};
+
+const loadInfo = async () => {
+  try {
+    const res = await fetch('/info', { cache: 'no-store', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+    if (!res.ok) return;
+    const info = await res.json();
+    renderExpire(info.expiresAt);
+  } catch (e) { /* 忽略，保持页面原有行为 */ }
+};
 
 // 用 AJAX 拉取文件列表并渲染，整页不做任何自动刷新。
 const renderList = async () => {
@@ -146,4 +175,5 @@ form.onsubmit = async (e) => {
 
 // 断网时立即提示；恢复后可直接点“重新连接”或重试上传（支持断点续传）。
 window.addEventListener('offline', showUp);
+loadInfo();
 renderList();

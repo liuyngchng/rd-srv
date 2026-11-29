@@ -134,6 +134,9 @@ func (l *authLimiter) reset(ip string) {
 
 var limiter = newAuthLimiter()
 
+// expiresAt 服务自动停止的时刻（零值表示不自动停止，一直运行）。
+var expiresAt time.Time
+
 // checkAuth 校验 Basic Auth，用户名必须为 rd，密码比对 password。
 // 连续失败 3 次后锁定，需重启服务才能再次登录。
 func checkAuth(w http.ResponseWriter, r *http.Request) bool {
@@ -221,6 +224,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		handleUpload(w, r)
 	case r.URL.Path == "/upload" && r.Method == http.MethodHead:
 		handleUploadOffset(w, r)
+	case r.URL.Path == "/info" && r.Method == http.MethodGet:
+		handleInfo(w, r)
 	case r.URL.Path == "/list" && r.Method == http.MethodGet:
 		handleList(w, r)
 	case r.Method == http.MethodGet || r.Method == http.MethodHead:
@@ -356,6 +361,19 @@ func handleUploadOffset(w http.ResponseWriter, r *http.Request) {
 type fileInfo struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
+}
+
+// handleInfo GET /info 返回服务信息（失效时刻等），供前端显示倒计时。
+func handleInfo(w http.ResponseWriter, r *http.Request) {
+	type infoResp struct {
+		ExpiresAt int64 `json:"expiresAt"` // Unix 秒；0 表示不自动停止
+	}
+	resp := infoResp{}
+	if !expiresAt.IsZero() {
+		resp.ExpiresAt = expiresAt.Unix()
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(resp)
 }
 
 // handleList GET /list 返回文件列表 JSON，供上传完成后原地刷新列表（不整页刷新）。
@@ -621,7 +639,8 @@ func main() {
 	}()
 
 	if d > 0 {
-		log.Printf("auto-stop after %s", d)
+		expiresAt = time.Now().Add(d)
+		log.Printf("auto-stop after %s (at %s)", d, expiresAt.Format("2006-01-02 15:04:05"))
 		go func() {
 			<-time.After(d)
 			log.Printf("duration %s reached, shutting down...", d)
