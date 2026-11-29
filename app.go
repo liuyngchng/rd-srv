@@ -34,13 +34,13 @@ var keyPEM []byte
 // 前端静态资源由独立文件维护（可正常使用编辑器高亮/lint/模板字符串），
 // 编译时通过 go:embed 打包进二进制，仍是单文件部署。
 //
-//go:embed index.html
+//go:embed web/index.html
 var indexHTML []byte
 
-//go:embed app.js
+//go:embed web/app.js
 var appJS []byte
 
-//go:embed style.css
+//go:embed web/style.css
 var styleCSS []byte
 
 var (

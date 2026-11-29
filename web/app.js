@@ -3,6 +3,9 @@ const fileInput = document.getElementById('file');
 const bar = document.getElementById('bar');
 const prog = document.getElementById('prog');
 const msg = document.getElementById('msg');
+const logBox = document.getElementById('log');
+const qbox = document.getElementById('qbox');
+const qlist = document.getElementById('qlist');
 const upBox = document.getElementById('up');
 const expireBox = document.getElementById('expire');
 
@@ -79,6 +82,13 @@ const fmtSpeed = s => {
   return (s / 1048576).toFixed(1) + ' MB/s';
 };
 
+const fmtSize = n => {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+};
+
 const fmtETA = s => {
   if (!isFinite(s) || s <= 0) return '';
   s = Math.round(s);
@@ -87,16 +97,100 @@ const fmtETA = s => {
   return Math.floor(s / 3600) + ' 小时 ' + Math.round((s % 3600) / 60) + ' 分';
 };
 
-// 停止按钮：置位标记并中断当前正在进行的 XHR 上传
+// 上传队列：一次只传一个文件，其余按提交顺序排队。
+// 不管是一次选多个文件，还是上传过程中再次提交，都进入同一队列串行执行。
 let currentXhr = null;
 let stopRequested = false;
+const uploadQueue = [];
+let queueRunning = false;
+
+// 队列中每一项：{ file, status: 'waiting' | 'active' }
+// 当前正在传的文件在 drainUploadQueue 中已 shift 出队列，但仍在 qItems 里以便更新状态。
+
+function fmtStatus(s) {
+  return s === 'active' ? '上传中' : '排队中';
+}
+
+function renderQueue() {
+  if (!qbox || !qlist) return;
+  if (qItems.length === 0) {
+    qbox.style.display = 'none';
+    qlist.innerHTML = '';
+    return;
+  }
+  qbox.style.display = 'block';
+  qlist.innerHTML = qItems.map(it =>
+    `<li><span class="q-status ${it.status === 'active' ? 'q-active' : 'q-wait'}">${fmtStatus(it.status)}</span>` +
+    `<span>${esc(it.file.name)}</span>` +
+    `<span class="q-size">${fmtSize(it.file.size)}</span></li>`
+  ).join('');
+}
+
+const qItems = [];
+function addQueueItem(file) {
+  qItems.push({ file, status: 'waiting' });
+  renderQueue();
+}
+function markActive(file) {
+  const it = qItems.find(x => x.file === file);
+  if (it) it.status = 'active';
+  renderQueue();
+}
+function removeQueueItem(file) {
+  const i = qItems.findIndex(x => x.file === file);
+  if (i >= 0) qItems.splice(i, 1);
+  renderQueue();
+}
+
+// 停止按钮：中止当前上传，并清空排队中的任务。
 document.getElementById('stop').onclick = () => {
   stopRequested = true;
+  uploadQueue.length = 0;
+  qItems.length = 0;
+  renderQueue();
   if (currentXhr) {
     currentXhr.abort();
     currentXhr = null;
   }
 };
+
+function logLine(text) {
+  if (!logBox) return;
+  const li = document.createElement('li');
+  li.textContent = text;
+  logBox.appendChild(li);
+}
+
+// 串行消费队列：上一个文件完成后才取下一个。
+async function drainUploadQueue() {
+  if (queueRunning) return;
+  queueRunning = true;
+  while (uploadQueue.length > 0) {
+    if (stopRequested) break;
+    const file = uploadQueue.shift();
+    markActive(file);
+    await uploadFile(file);
+    removeQueueItem(file);
+  }
+  queueRunning = false;
+  if (stopRequested) {
+    // 停止后丢弃剩余任务；标志保留到下次提交时再复位。
+    uploadQueue.length = 0;
+    qItems.length = 0;
+    renderQueue();
+    return;
+  }
+  if (uploadQueue.length === 0) {
+    msg.textContent = '全部上传完成';
+    renderList();
+  }
+}
+
+function enqueueUpload(file) {
+  addQueueItem(file);
+  uploadQueue.push(file);
+  drainUploadQueue();
+}
 
 const uploadFile = async (file) => {
   const name = file.name;
@@ -120,9 +214,9 @@ const uploadFile = async (file) => {
   msg.textContent = (offset > 0 ? `检测到已上传 ${offset} 字节，续传: ` : '正在上传: ') + name + ` · 已完成 ${p0}%`;
   const start = Date.now();
   let lastLoaded = 0, lastTime = start, smoothSpeed = 0;
+  const xhr = new XMLHttpRequest();
+  currentXhr = xhr;
   await new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    currentXhr = xhr;
     xhr.open('POST', '/upload?name=' + encodeURIComponent(name) + '&offset=' + offset);
     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
     xhr.upload.onprogress = (ev) => {
@@ -145,32 +239,28 @@ const uploadFile = async (file) => {
     xhr.onabort = () => reject(new Error('已停止'));
     xhr.send(file.slice(offset));
   }).then(() => {
-    msg.textContent = `${name} 上传完成 (${fmtSpeed(file.size / ((Date.now() - start) / 1000))})`;
+    if (currentXhr === xhr) currentXhr = null;
+    const elapsed = (Date.now() - start) / 1000;
+    logLine(`${name} 上传完成 (用时 ${fmtETA(elapsed)})`);
   }).catch(err => {
-    currentXhr = null;
+    if (currentXhr === xhr) currentXhr = null;
     if (err && err.message === '已停止') {
-      msg.textContent = `${name} 已停止上传`;
+      logLine(`${name} 已停止上传`);
     } else {
-      msg.textContent = `${name} 上传失败: ${err.message}`;
+      logLine(`${name} 上传失败: ${err.message}`);
       showUp();
     }
   });
 };
 
-form.onsubmit = async (e) => {
+form.onsubmit = (e) => {
   e.preventDefault();
   if (!fileInput.files.length) return;
   stopRequested = false;
   prog.style.display = 'block';
   for (const file of fileInput.files) {
-    if (stopRequested) {
-      msg.textContent = '已停止上传';
-      break;
-    }
-    await uploadFile(file);
+    enqueueUpload(file);
   }
-  if (!stopRequested) msg.textContent = '全部上传完成';
-  renderList();
 };
 
 // 断网时立即提示；恢复后可直接点“重新连接”或重试上传（支持断点续传）。

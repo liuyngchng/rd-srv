@@ -1,6 +1,0 @@
-body{font-family:sans-serif;max-width:800px;margin:40px auto;padding:0 20px}
-#expire{color:#c62828;font-weight:bold;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin-top:20px}
-td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}
-#bar{height:20px;background:#4caf50;width:0;transition:width .2s}
-#prog{background:#eee;width:100%;margin-top:10px}
