@@ -103,10 +103,63 @@ const fmtETA = s => {
 
 // 上传队列：一次只传一个文件，其余按提交顺序排队。
 // 不管是一次选多个文件，还是上传过程中再次提交，都进入同一队列串行执行。
+// 队列会持久化到 IndexedDB，刷新页面（包括 Ctrl+F5）后能恢复并断点续传。
 let currentXhr = null;
 let stopRequested = false;
-const uploadQueue = [];
 let queueRunning = false;
+const uploadQueue = []; // 排队中的文件项（等待上传）
+let activeItem = null;  // 正在上传的文件项（含 File 数据，用于刷新后恢复）
+let itemSeq = 0;
+
+// 队列项：{ id, name, size, file, resume }。name/size 单独保存，避免从
+// IndexedDB 读回的对象退化（部分浏览器可能把 File 还原成 Blob 而丢失 name）。
+const makeItem = (file) => ({
+  id: (Date.now().toString(36) + '-' + (++itemSeq) + '-' + Math.random().toString(36).slice(2, 8)),
+  name: file.name,
+  size: file.size,
+  file,
+});
+
+// ---- IndexedDB 持久化（Blob/File 可结构化克隆，浏览器会落盘而非常驻内存）----
+const IDB_NAME = 'rd-upload';
+const IDB_STORE = 'state';
+const IDB_KEY = 'queue';
+
+const idbOpen = () => new Promise((resolve, reject) => {
+  const req = indexedDB.open(IDB_NAME, 1);
+  req.onupgradeneeded = () => {
+    if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
+  };
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+
+const idbGet = async (key) => {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(IDB_STORE).objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+};
+
+const idbPut = async (key, value) => {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+};
+
+// 把当前内存中的队列快照写入 IndexedDB；失败不影响上传本身。
+const persistQueue = async () => {
+  try {
+    await idbPut(IDB_KEY, { active: activeItem, pending: uploadQueue.slice() });
+  } catch (e) { /* 忽略持久化失败 */ }
+};
 
 // “上传队列”只显示等待中的文件；正在上传的文件单独进入“上传中”区（带进度条）。
 const qItems = [];
@@ -122,29 +175,30 @@ function renderQueue() {
   if (qcount) qcount.textContent = `（${qItems.length} 个排队中）`;
   qlist.innerHTML = qItems.map(it =>
     `<li><span class="q-status q-wait">排队中</span>` +
-    `<span>${esc(it.file.name)}</span>` +
-    `<span class="q-size">${fmtSize(it.file.size)}</span></li>`
+    `<span>${esc(it.name)}</span>` +
+    `<span class="q-size">${fmtSize(it.size)}</span></li>`
   ).join('');
 }
 
-function addQueueItem(file) {
-  qItems.push({ file });
+function addQueueItem(item) {
+  qItems.push(item);
   renderQueue();
 }
 
-function removeQueueItem(file) {
-  const i = qItems.findIndex(x => x.file === file);
+function removeQueueItem(item) {
+  const i = qItems.findIndex(x => x.id === item.id);
   if (i >= 0) qItems.splice(i, 1);
   renderQueue();
 }
 
 // 显示/更新“上传中”区：文件名 + 进度条 + 详情文字。
-function showActive(file, loaded) {
+function showActive(item, loaded) {
   if (!uploadingBox) return;
   uploadingBox.style.display = 'block';
-  if (activeName) activeName.textContent = file.name;
-  const p = setProgress(file, loaded);
-  if (activeDetail) activeDetail.textContent = `已完成 ${p}% · ${fmtSize(loaded)} / ${fmtSize(file.size)}`;
+  if (activeName) activeName.textContent = item.name;
+  const p = Math.min(100, Math.round(loaded / item.size * 100));
+  bar.style.width = p + '%';
+  if (activeDetail) activeDetail.textContent = `已完成 ${p}% · ${fmtSize(loaded)} / ${fmtSize(item.size)}`;
 }
 
 function hideActive() {
@@ -160,7 +214,9 @@ document.getElementById('stop').onclick = () => {
   stopRequested = true;
   uploadQueue.length = 0;
   qItems.length = 0;
+  activeItem = null;
   renderQueue();
+  persistQueue();
   if (currentXhr) {
     currentXhr.abort();
     currentXhr = null;
@@ -177,37 +233,58 @@ function logLine(text) {
 async function drainUploadQueue() {
   if (queueRunning) return;
   queueRunning = true;
-  while (uploadQueue.length > 0) {
-    if (stopRequested) break;
-    const file = uploadQueue.shift();
-    removeQueueItem(file);        // 从“排队中”移出
-    showActive(file, 0);          // 进入“上传中”区
-    await uploadFile(file);
-    hideActive();
+  try {
+    // 优先续传刷新前正在上传的文件
+    if (activeItem) {
+      const it = activeItem;
+      showActive(it, 0);
+      await uploadFile(it);
+      hideActive();
+      activeItem = null;
+      await persistQueue();
+    }
+    while (uploadQueue.length > 0 && !stopRequested) {
+      const it = uploadQueue.shift();
+      removeQueueItem(it);      // 从“排队中”移出
+      activeItem = it;
+      await persistQueue();     // 先落盘再开始传，刷新后能恢复
+      showActive(it, 0);        // 进入“上传中”区
+      await uploadFile(it);
+      hideActive();
+      activeItem = null;
+      await persistQueue();
+    }
+  } finally {
+    queueRunning = false;
   }
-  queueRunning = false;
   if (stopRequested) {
     // 停止后丢弃剩余任务；标志保留到下次提交时再复位。
     uploadQueue.length = 0;
     qItems.length = 0;
+    activeItem = null;
     renderQueue();
     hideActive();
+    await persistQueue();
     return;
   }
-  if (uploadQueue.length === 0) {
+  if (uploadQueue.length === 0 && !activeItem) {
     msg.textContent = '全部上传完成';
     renderList();
   }
 }
 
 function enqueueUpload(file) {
-  addQueueItem(file);
-  uploadQueue.push(file);
+  const item = makeItem(file);
+  addQueueItem(item);
+  uploadQueue.push(item);
+  persistQueue();
   drainUploadQueue();
 }
 
-const uploadFile = async (file) => {
-  const name = file.name;
+const uploadFile = async (item) => {
+  const file = item.file;
+  const name = item.name;
+  const size = item.size;
   // 先查服务端已有大小，判断是否续传
   let serverSize = 0;
   try {
@@ -222,10 +299,17 @@ const uploadFile = async (file) => {
       h.send();
     });
   } catch (e) { serverSize = 0; }
-  // 服务端已有且小于本文件大小 => 续传；否则从头覆盖上传
-  const offset = (serverSize > 0 && serverSize < file.size) ? serverSize : 0;
+  // 服务端已有且小于本文件大小 => 续传；刷新恢复的任务若服务端已完整，则跳过；
+  // 其余情况（包括用户重新选择同名文件）从头覆盖上传。
+  let offset = 0;
+  if (serverSize > 0 && serverSize < size) {
+    offset = serverSize;
+  } else if (item.resume && serverSize >= size) {
+    logLine(`${name} 已完整上传，跳过`);
+    return;
+  }
   const p0 = setProgress(file, offset);
-  if (activeDetail) activeDetail.textContent = (offset > 0 ? `检测到已上传 ${offset} 字节，续传 · ` : '') + `已完成 ${p0}% · ${fmtSize(offset)} / ${fmtSize(file.size)}`;
+  if (activeDetail) activeDetail.textContent = (offset > 0 ? `检测到已上传 ${offset} 字节，续传 · ` : '') + `已完成 ${p0}% · ${fmtSize(offset)} / ${fmtSize(size)}`;
   const start = Date.now();
   let lastLoaded = 0, lastTime = start, smoothSpeed = 0;
   const xhr = new XMLHttpRequest();
@@ -243,9 +327,9 @@ const uploadFile = async (file) => {
         // 平滑速度：新采样占 0.3，旧值占 0.7，避免瞬时抖动导致 ETA 跳变
         smoothSpeed = smoothSpeed ? 0.7 * smoothSpeed + 0.3 * inst : inst;
         lastLoaded = ev.loaded; lastTime = now;
-        const remain = file.size - loaded;
+        const remain = size - loaded;
         const eta = fmtETA(remain / smoothSpeed);
-        if (activeDetail) activeDetail.textContent = `已完成 ${p}% · ${fmtSize(loaded)} / ${fmtSize(file.size)} · ${fmtSpeed(smoothSpeed)}${eta ? ' · 预计还需要 ' + eta : ''}`;
+        if (activeDetail) activeDetail.textContent = `已完成 ${p}% · ${fmtSize(loaded)} / ${fmtSize(size)} · ${fmtSpeed(smoothSpeed)}${eta ? ' · 预计还需要 ' + eta : ''}`;
       }
     };
     xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error('HTTP ' + xhr.status));
@@ -268,6 +352,31 @@ const uploadFile = async (file) => {
   });
 };
 
+// 页面加载时恢复上次未完成的队列（含正在上传的文件），并自动续传。
+async function restoreQueue() {
+  let state = null;
+  try { state = await idbGet(IDB_KEY); } catch (e) { state = null; }
+  if (!state) return;
+  const pending = Array.isArray(state.pending)
+    ? state.pending.filter(it => it && it.file instanceof Blob)
+    : [];
+  uploadQueue.length = 0;
+  qItems.length = 0;
+  for (const it of pending) {
+    it.resume = true;
+    uploadQueue.push(it);
+    qItems.push(it);
+  }
+  if (state.active && state.active.file instanceof Blob) {
+    state.active.resume = true;
+    activeItem = state.active;
+  }
+  renderQueue();
+  if (activeItem || uploadQueue.length > 0) {
+    drainUploadQueue();
+  }
+}
+
 form.onsubmit = (e) => {
   e.preventDefault();
   if (!fileInput.files.length) return;
@@ -281,3 +390,4 @@ form.onsubmit = (e) => {
 window.addEventListener('offline', showUp);
 loadInfo();
 renderList();
+restoreQueue();
