@@ -70,7 +70,7 @@ const renderList = async () => {
     const list = await res.json();
     tb.innerHTML = list.map(f => {
       const dl = '/files/' + encodeURIComponent(f.name);
-      return `<tr><td>${esc(f.name)}</td><td>${f.size}</td><td><a href="${esc(dl)}" download>下载</a></td></tr>`;
+      return `<tr><td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td><a href="${esc(dl)}" download>下载</a></td></tr>`;
     }).join('');
   } catch (e) {
     tb.innerHTML = '';
